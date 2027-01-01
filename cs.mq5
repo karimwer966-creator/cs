@@ -1,9 +1,9 @@
 //+------------------------------------------------------------------+
-//|                        QuantumSMC_Gold_AI_v13_34.mq5             |
+//|                        QuantumSMC_Gold_AI_v13_36.mq5             |
 //|          Advanced Multi-Asset SMC + Order Flow Proxy Analysis     |
 //+------------------------------------------------------------------+
 #property copyright "Quantum SMC Gold AI Enterprise"
-#property version   "13.35"
+#property version   "13.36"
 #property indicator_chart_window
 #property indicator_buffers 12
 #property indicator_plots   4
@@ -27,7 +27,7 @@
 #include <Object.mqh>
 #include <Arrays\ArrayObj.mqh>
 
-//==================== ORDER FLOW PROXY MODULE (v13.34) ====================
+//==================== ORDER FLOW PROXY MODULE (v13.36) ====================
 // Quote-tick based. NOT real bid/ask aggressor volume.
 struct SBarFlow
 {
@@ -35,42 +35,6 @@ struct SBarFlow
    double max_delta, min_delta;   // intrabar delta extremes
    bool   from_ticks;             // false = candle-shape (CLV) fallback
 };
-
-// Tick rule on the mid price: mid up = buy, mid down = sell,
-// unchanged = same side as the previous tick.
-bool QF_BuildTickFlow(const string symbol, const datetime bar_open, const int period_sec,
-                      const int min_ticks, SBarFlow &f)
-{
-   ZeroMemory(f);
-   MqlTick tk[];
-   ulong from_ms = (ulong)bar_open * 1000;
-   ulong to_ms   = from_ms + (ulong)period_sec * 1000 - 1;
-   int n = CopyTicksRange(symbol, tk, COPY_TICKS_ALL, from_ms, to_ms);
-   if(n < min_ticks) return false;   // history missing or still syncing
-
-   double eps = SymbolInfoDouble(symbol, SYMBOL_POINT) * 0.1;
-   double prev_mid = 0.0;
-   int dir = 0;
-   for(int k = 0; k < n; k++)
-   {
-      if(tk[k].bid <= 0.0 || tk[k].ask <= 0.0) continue;
-      double mid = (tk[k].bid + tk[k].ask) * 0.5;
-      if(prev_mid > 0.0)
-      {
-         if(mid > prev_mid + eps)      dir = 1;
-         else if(mid < prev_mid - eps) dir = -1;
-         if(dir > 0)      f.buy  += 1.0;
-         else if(dir < 0) f.sell += 1.0;
-         double d = f.buy - f.sell;
-         f.max_delta = MathMax(f.max_delta, d);
-         f.min_delta = MathMin(f.min_delta, d);
-      }
-      prev_mid = mid;
-   }
-   f.delta = f.buy - f.sell;
-   f.from_ticks = (f.buy + f.sell > 0.0);
-   return f.from_ticks;
-}
 
 // Same formula as the current CalcDelta, used when ticks are unavailable
 void QF_ClvFlow(const double high, const double low, const double close,
@@ -184,6 +148,25 @@ enum ENUM_RISK_MODE
    RISK_FIXED_LOTS      = 3
 };
 
+// v13.36: قِمع القرار — لماذا لم تُنفَّذ صفقة؟
+enum ENUM_BLOCK_CODE
+{
+   BLK_CHOP = 0,
+   BLK_SPREAD,
+   BLK_DEAD,
+   BLK_RISK,
+   BLK_LOT,
+   BLK_FRICTION,
+   BLK_NOTOUCH,
+   BLK_NOREJECT,
+   BLK_TIMEOUT,
+   BLK_LEFTZONE,
+   BLK_ZONEDEAD,
+   BLK_QUALIFY,
+   BLK_DATA,
+   BLK_COUNT
+};
+
 //==================== INPUTS ====================
 input group "====== INTERNAL ANALYSIS & LOCAL JSON TELEMETRY ======"
 input bool   InpEnableAIBridge          = true; // legacy name; exports local files only, no external AI/API
@@ -192,16 +175,16 @@ input bool   InpExportPerfReport        = true;
 
 input group "====== GOLD ZONE & POI ======"
 input bool   InpEnableGoldPOI           = true;
-input int    InpMinGoldenScore          = 60;
-input int    InpMinTradeScore           = 52;
-input int    InpMinDrawScore            = 35;
+input int    InpMinGoldenScore          = 85;  // v13.36: مقياس جديد غير مشبع
+input int    InpMinTradeScore           = 78;  // v13.36
+input int    InpMinDrawScore            = 45;  // v13.36
 input int    InpMaxDrawZones            = 8;
 input int    InpMaxHistoryBars          = 3000;
 input double InpMaxZoneDistATR          = 3.5;
 input double InpVolumeImpulseMult       = 1.35;
 input double InpImpulseBodyATR          = 0.80;
-input double InpGoldPsychStep           = 10.0;
-input double InpGoldMajorStep           = 50.0;
+input double InpGoldPsychStep           = 0.0;  // v13.36: 0 = اشتقاق تلقائي من ADR
+input double InpGoldMajorStep           = 0.0;  // v13.36: 0 = اشتقاق تلقائي من ADR
 input bool   InpOBFullCandle            = false;
 input color  InpColorGolden             = clrGold;
 input color  InpColorStrongest          = clrWhite;
@@ -217,12 +200,16 @@ input bool   InpRequireCloseInHalf      = true;
 input double InpMinTriggerRangeATR      = 0.35;
 input double InpMinRiskATR              = 0.45;
 input double InpMaxRiskATR              = 3.20;
+input bool   InpUseTargetOptimizer      = false; // v13.36: معطّل افتراضياً (نموذج احتمال غير معاير)
 input double InpMinRR1                  = 2.0;
 input double InpRR2                     = 3.5;
 input double InpSLBufferATR             = 0.55;
 input int    InpRetestTimeout           = 40;
 input int    InpMaxTradeBars            = 90;
 input double InpTouchTolATR             = 0.25;  // v13.33: max distance from zone to confirm (ATR)
+input double InpMaxSpreadATR            = 0.28;  // v13.36: السقف الحقيقي = نسبة من ATR
+input double InpMaxSpreadPoints         = 320.0; // v13.36: سقف مطلق احتياطي (نقاط)
+input double InpAtrFallbackPoints       = 80.0;  // v13.36: قيمة احتياطية عند فقدان ATR (0 = رفض)
 
 input group "====== POSITION SIZING & EXECUTION COSTS ======"
 input ENUM_RISK_MODE InpRiskMode        = RISK_PERCENT_BALANCE;
@@ -235,8 +222,9 @@ input double InpCommissionAccountCurrencyPerLot = 7.0; // account currency per l
 input double InpSlippagePoints          = 15.0;
 
 input group "====== LIQUIDITY OBSTACLE FILTER ======"
-input bool   InpEnableDijkstraFilter    = true;
+input bool   InpEnableDijkstraFilter    = true;  // مجموع عوائق مرجّح (ليس بحث مسار)
 input double InpMaxPathFriction         = 2.20;
+input int    InpObstacleMinScore        = 45;    // v13.36: أي منطقة معتبرة تُحسب عائقاً
 
 input group "====== ORDER FLOW PROXY & EXPIRATION ======"
 input bool   InpEnableOrderFlow         = true;
@@ -252,15 +240,17 @@ input color  InpColorAbsSell            = clrCrimson;
 input bool   InpUseTickDelta            = true;  // v13.34: tick-rule delta (fallback: candle shape)
 input int    InpTickHistoryBars         = 1500;  // v13.34: recent bars rebuilt from ticks
 input int    InpMinTicksPerBar          = 20;    // v13.34
-input double InpProfileStep             = 0.25;  // v13.34: profile bin size in price units
+input double InpProfileStep             = 0.0;   // v13.36: 0 = اشتقاق تلقائي (ADR/240)
 
 input group "====== DEAD ZONES & HOLIDAY CIRCUIT BREAKER ======"
 input bool   InpEnableDeadZones         = true;
 input bool   InpBlockInDeadTime         = true;
-input bool   InpHolidayFilter           = true;
+input bool   InpHolidayFilter           = false; // v13.36: معطّل افتراضياً (كان يحجب 22/12-03/01)
+input string InpHolidayFromMMDD         = "12-24";
+input string InpHolidayToMMDD           = "01-02";
 input bool   InpAutoGMTOffset           = true;
 input int    InpServerGMTOffset         = 2;
-input string InpDeadWindowsGMT          = "21:30-00:30,11:30-12:45";
+input string InpDeadWindowsGMT          = "21:30-00:30";  // v13.36: أزلنا 11:30-12:45 (تداخل لندن/نيويورك)
 input bool   InpUseEconomicCalendar     = true;
 input string InpNewsEventsGMT           = "";
 input int    InpNewsBufferMin           = 25;
@@ -277,6 +267,10 @@ input int    InpAsianStartHour          = 0;
 input int    InpAsianEndHour            = 7;
 input int    InpLondonOpenGMT           = 7;
 input int    InpLondonJudasEndGMT       = 11;
+input string InpKZ1From                 = "07:00";  // v13.36: killzone 1 (GMT)
+input string InpKZ1To                   = "10:30";
+input string InpKZ2From                 = "12:30";  // v13.36: killzone 2 (GMT)
+input string InpKZ2To                   = "16:00";
 
 input group "====== INDICATORS & HTF FILTER ======"
 input int    InpEMAFast                 = 50;
@@ -521,6 +515,13 @@ datetime    g_news_loaded = 0;
 datetime    g_news_last_try = 0;
 bool        g_dead_time = false, g_dead_vol = false;
 string      g_dead_why = "";
+
+// v13.36
+int         g_kz1_a = 420, g_kz1_b = 630, g_kz2_a = 750, g_kz2_b = 960;  // دقائق GMT
+int         g_cvd_from = 1;          // أول شمعة يبدأ عندها تسلسل CVD صالح
+double      g_vp_step = 0.0;         // خط بن البروفايل المثبّت لليوم الحالي
+bool        g_atr_fallback = false;  // صحيح إذا فُقد ATR خلال الشمعة الجارية
+int         g_block_cnt[BLK_COUNT];  // عدّادات أسباب الرفض
 int         g_bias = 0;
 string      g_best_buy = "", g_best_sell = "", g_best_all = "";
 
@@ -546,7 +547,7 @@ double      g_battle_relative_volume = 0.0;
 double      g_battle_delta_proxy = 0.0;
 
 void ExportAIPayload(const string event_type = "MANUAL_SNAPSHOT");
-void ExportPerformanceAndCalibrationReports();
+void ExportPerformanceAndCalibrationReports(const bool force = false);
 void DrawHistoricalSignal(const SSetup &s);
 void Background(const string name, const ENUM_BASE_CORNER corner, const int x, const int y, const int w, const int h);
 void Panel(const string name, const ENUM_BASE_CORNER corner, const int x, const int y, const string txt, const color col);
@@ -681,6 +682,8 @@ void ResetEngineState()
    g_dead_time = false; g_dead_vol = false; g_dead_why = "";
    g_best_buy = ""; g_best_sell = ""; g_best_all = "";
    g_blocker = "";
+   g_cvd_from = 1; g_vp_step = 0.0; g_atr_fallback = false;
+   ArrayInitialize(g_block_cnt, 0);
 
    g_mtf_vote = 0;
    g_mtf_agreement = 0;
@@ -758,8 +761,48 @@ string MaskToString(const ulong mask)
 double AtrAt(const int i)
 {
    double a = (i >= 0 && i < ArraySize(BufATR)) ? BufATR[i] : 0.0;
-   if(a <= 0.0 || a == EMPTY_VALUE) a = _Point * 80.0;
+   if(a <= 0.0 || a == EMPTY_VALUE || !MathIsValidNumber(a))
+   {
+      // v13.36: لا نُخفي فشل البيانات — قيمة احتياطية + علم يمنع إنشاء إشارة
+      g_atr_fallback = true;
+      a = _Point * MathMax(1.0, InpAtrFallbackPoints);
+   }
    return a;
+}
+
+// v13.36: تقريب إلى 1/2/5 × 10^k (أرقام "دائرية" بأي أداة)
+double SnapRound(const double v)
+{
+   if(v <= 0.0 || !MathIsValidNumber(v)) return 0.0;
+   double mag = MathPow(10.0, MathFloor(MathLog10(v)));
+   if(mag <= 0.0) return v;
+   double m = v / mag;
+   if(m < 1.5)      m = 1.0;
+   else if(m < 3.5) m = 2.0;
+   else if(m < 7.5) m = 5.0;
+   else             m = 10.0;
+   return NormalizeDouble(m * mag, _Digits);
+}
+double AtrOrRangeProxy()
+{
+   if(g_adr > _Point) return g_adr;              // متوسط المدى اليومي
+   double a = AtrAt(gN > 1 ? gN - 2 : 0);
+   return MathMax(a * 4.0, _Point * 100.0);      // تقريب معقول قبل جهوزية D1
+}
+double PsychStepMinor()
+{
+   if(InpGoldPsychStep > 0.0) return InpGoldPsychStep;
+   return SnapRound(AtrOrRangeProxy() / 10.0);
+}
+double PsychStepMajor()
+{
+   if(InpGoldMajorStep > 0.0) return InpGoldMajorStep;
+   return SnapRound(AtrOrRangeProxy() / 2.0);
+}
+double ProfileStepForSymbol()
+{
+   if(InpProfileStep > 0.0) return InpProfileStep;
+   return NormalizeDouble(MathMax(_Point, SnapRound(AtrOrRangeProxy() / 240.0)), _Digits);
 }
 double AdxAt(const int i)
 {
@@ -770,10 +813,11 @@ double AdxAt(const int i)
 long DayKey(const datetime t) { return (long)t / 86400; }
 string GradeOf(const int s)
 {
-   if(s >= 88) return "S+";
-   if(s >= 78) return "A+";
-   if(s >= 65) return "A";
-   if(s >= 52) return "B";
+   // v13.36: معايرة على المقياس غير المشبع
+   if(s >= 92) return "S+";
+   if(s >= 88) return "A+";
+   if(s >= 82) return "A";
+   if(s >= 70) return "B";
    return "C";
 }
 int GradeIndex(const string g)
@@ -954,7 +998,9 @@ void ComputePositionSizing(const double risk_price, double &out_lots,
 
    out_lots = stepped;
    out_risk_account_ccy = out_lots * risk_per_lot;
-   out_risk_pct = (bal > 0.0) ? (out_risk_account_ccy / bal) * 100.0 : 0.0;
+   // v13.36: النسبة تُقاس على الأساس الصحيح (رصيد/إكويتي حسب الوضع)
+   double pct_base = (InpRiskMode == RISK_PERCENT_EQUITY) ? eq : bal;
+   out_risk_pct = (pct_base > 0.0) ? (out_risk_account_ccy / pct_base) * 100.0 : 0.0;
    if(InpCommissionAccountCurrencyPerLot > 0.0)
       out_comm_r = InpCommissionAccountCurrencyPerLot / risk_per_lot;
 }
@@ -966,14 +1012,27 @@ string JsonPrice(const double value)
 }
 
 //==================== TIME / NEWS / SESSION ====================
+int ParseMMDD(const string s)
+{
+   string p[];
+   if(StringSplit(s, '-', p) != 2) return -1;
+   int m = (int)StringToInteger(p[0]);
+   int d = (int)StringToInteger(p[1]);
+   if(m < 1 || m > 12 || d < 1 || d > 31) return -1;
+   return m * 100 + d;
+}
 bool IsHolidaySeason(const datetime t)
 {
+   // v13.36: نطاق قابل للتحكم (MM-DD) ومعطّل افتراضياً، ويدعم عبور رأس السنة
    if(!InpHolidayFilter) return false;
+   int from = ParseMMDD(InpHolidayFromMMDD);
+   int to   = ParseMMDD(InpHolidayToMMDD);
+   if(from < 0 || to < 0) return false;
    MqlDateTime dt;
    TimeToStruct(t, dt);
-   if(dt.mon == 12 && dt.day >= 22) return true;
-   if(dt.mon == 1  && dt.day <= 3)  return true;
-   return false;
+   int md = dt.mon * 100 + dt.day;
+   if(from <= to) return (md >= from && md <= to);
+   return (md >= from || md <= to);
 }
 int ParseHHMM(string s)
 {
@@ -1109,14 +1168,17 @@ bool IsDeadVol(const int i)
 }
 bool IsInKillzone(const datetime server_t)
 {
+   // v13.36: النوافذ من المدخلات (تعالج مشكلة التوقيت الصيفي)
    MqlDateTime dt;
    TimeToStruct(server_t - g_gmt_off, dt);
    int m = dt.hour * 60 + dt.min;
-   return ((m >= 420 && m <= 630) || (m >= 750 && m <= 960));
+   bool in1 = (g_kz1_a < g_kz1_b) ? (m >= g_kz1_a && m <= g_kz1_b) : (m >= g_kz1_a || m <= g_kz1_b);
+   bool in2 = (g_kz2_a < g_kz2_b) ? (m >= g_kz2_a && m <= g_kz2_b) : (m >= g_kz2_a || m <= g_kz2_b);
+   return (in1 || in2);
 }
 
 //==================== ORDER FLOW PROXY / PROFILE ====================
-void CalcDelta(const int i)
+void EnsureFlowArray()
 {
    int sz = ArraySize(g_flow);
    if(sz < gN)
@@ -1124,14 +1186,75 @@ void CalcDelta(const int i)
       ArrayResize(g_flow, gN, 1024);
       for(int k = sz; k < gN; k++) ZeroMemory(g_flow[k]);
    }
-   SBarFlow f;
-   ZeroMemory(f);
-   if(InpEnableOrderFlow)
+}
+
+// v13.36: بناء تدفق كل الشموع من التكات في مرور واحد (بدل نداء لكل شمعة).
+// Tick rule على منتصف السعر: mid up = buy، mid down = sell، بلا تغيير = نفس الجهة.
+int QF_BuildTickFlowRange(const string symbol, const int first_bar, const int last_bar)
+{
+   EnsureFlowArray();
+   if(!InpEnableOrderFlow || !InpUseTickDelta) return 0;
+   if(first_bar < 1 || last_bar >= gN || first_bar > last_bar) return 0;
+
+   for(int i = first_bar; i <= last_bar; i++)
    {
-      bool ok = InpUseTickDelta && i >= gN - InpTickHistoryBars &&
-                QF_BuildTickFlow(_Symbol, gT[i], PeriodSeconds(), InpMinTicksPerBar, f);
-      if(!ok) QF_ClvFlow(gH[i], gL[i], gC[i], gV[i], f);
+      g_flow[i].buy = 0.0;       g_flow[i].sell = 0.0;      g_flow[i].delta = 0.0;
+      g_flow[i].max_delta = 0.0; g_flow[i].min_delta = 0.0; g_flow[i].from_ticks = false;
    }
+
+   MqlTick tk[];
+   ArraySetAsSeries(tk, false);
+   ulong from_ms = (ulong)gT[first_bar] * 1000;
+   ulong to_ms   = ((ulong)gT[last_bar] + (ulong)PeriodSeconds()) * 1000 - 1;
+   int n = CopyTicksRange(symbol, tk, COPY_TICKS_ALL, from_ms, to_ms);
+   if(n <= 0) return 0;                    // لا تكات (نمذجة غير Real Ticks) -> CLV
+
+   double eps = SymbolInfoDouble(symbol, SYMBOL_POINT) * 0.1;
+   double prev_mid = 0.0;
+   int    dir = 0;
+   int    b = first_bar;
+   for(int k = 0; k < n && b <= last_bar; k++)
+   {
+      if(tk[k].bid <= 0.0 || tk[k].ask <= 0.0) continue;
+      while(b < last_bar && (long)tk[k].time >= (long)gT[b] + PeriodSeconds())
+      {
+         b++;
+         dir = 0;
+         prev_mid = 0.0;
+      }
+      double mid = (tk[k].bid + tk[k].ask) * 0.5;
+      if(prev_mid > 0.0)
+      {
+         if(mid > prev_mid + eps)      dir = 1;
+         else if(mid < prev_mid - eps) dir = -1;
+         if(dir > 0)      g_flow[b].buy  += 1.0;
+         else if(dir < 0) g_flow[b].sell += 1.0;
+         double d = g_flow[b].buy - g_flow[b].sell;
+         g_flow[b].max_delta = MathMax(g_flow[b].max_delta, d);
+         g_flow[b].min_delta = MathMin(g_flow[b].min_delta, d);
+      }
+      prev_mid = mid;
+   }
+
+   int ok_count = 0;
+   for(int i = first_bar; i <= last_bar; i++)
+   {
+      g_flow[i].delta = g_flow[i].buy - g_flow[i].sell;
+      g_flow[i].from_ticks = (g_flow[i].buy + g_flow[i].sell >= InpMinTicksPerBar);
+      if(g_flow[i].from_ticks) ok_count++;
+   }
+   return ok_count;
+}
+
+void CalcDelta(const int i)
+{
+   // v13.36: O(1) — التدفق بُني مسبقاً بواسطة QF_BuildTickFlowRange
+   if(i < 0) return;
+   EnsureFlowArray();
+   if(i >= gN) return;
+   SBarFlow f = g_flow[i];
+   if(InpEnableOrderFlow && !f.from_ticks)
+      QF_ClvFlow(gH[i], gL[i], gC[i], gV[i], f);   // fallback: شكل الشمعة (CLV)
    g_flow[i]   = f;
    BufDelta[i] = f.delta;
    BufCVD[i]   = (i > 0 && DayKey(gT[i]) == DayKey(gT[i - 1])) ? BufCVD[i - 1] + f.delta : f.delta;
@@ -1140,17 +1263,20 @@ void UpdatePOC(const int i)
 {
    BufPOC[i] = EMPTY_VALUE;
    if(!InpCalculateSessionPOC || i < 0 || i >= gN) return;
-   double step = InpProfileStep;
    double mid = (gH[i] + gL[i]) * 0.5;
    if(mid <= 0.0) return;
    if(DayKey(gT[i]) != g_vp_day)
    {
-      g_vp_day = DayKey(gT[i]);
+      g_vp_day  = DayKey(gT[i]);
+      g_vp_step = ProfileStepForSymbol();   // v13.36: خط البن يُثبَّت لليوم كامل
       ArrayResize(g_vp, POC_BINS);
       ArrayInitialize(g_vp, 0.0);
-      g_vp_base = (long)MathFloor(mid / step) - POC_BINS / 2;
+      g_vp_base = (long)MathFloor(mid / g_vp_step) - POC_BINS / 2;
       g_vp_best = -1;
+      g_poc     = 0.0;                      // v13.36: لا نورّث POC من اليوم السابق
    }
+   double step = g_vp_step;
+   if(step <= 0.0) return;
    double vol = (double)gV[i];
    if(vol <= 0.0)
    {
@@ -1197,7 +1323,8 @@ void UpdateDivergence(const int i)
       bool is_low = (side == 0);
       if(is_low ? !IsFractalLow(p, 3) : !IsFractalHigh(p, 3)) continue;
       int q = is_low ? g_piv_lo : g_piv_hi;
-      if(q >= 0 && DayKey(gT[q]) == DayKey(gT[p]) && QF_SameSource(g_flow, q, p))
+      // v13.36: لا مقارنة قبل أن يبدأ تسلسل CVD الصالح (كان يبدأ من صفر)
+      if(q >= g_cvd_from + 5 && DayKey(gT[q]) == DayKey(gT[p]) && QF_SameSource(g_flow, q, p))
       {
          bool reg_div = is_low ? (gL[p] < gL[q] && BufCVD[p] > BufCVD[q])
                                : (gH[p] > gH[q] && BufCVD[p] < BufCVD[q]);
@@ -1294,7 +1421,7 @@ void UpdateAsiaAndJudas(const int i, const bool live)
             g_judas_type = "JUDAS_BEAR";
             TagJudasZones(false);
             if(live && InpAlertJudas && !g_tester)
-               Alert(StringFormat("[QSMC JUDAS SWING] %s Swept Asia High @ %.2f -> Bearish Manipulation", _Symbol, g_asia_hi));
+               Alert(StringFormat("[QSMC JUDAS SWING] %s Swept Asia High @ %s -> Bearish Manipulation", _Symbol, DoubleToString(g_asia_hi, _Digits)));
          }
          else if(g_asia_pending_lo && gC[i] > g_asia_lo)
          {
@@ -1303,7 +1430,7 @@ void UpdateAsiaAndJudas(const int i, const bool live)
             g_judas_type = "JUDAS_BULL";
             TagJudasZones(true);
             if(live && InpAlertJudas && !g_tester)
-               Alert(StringFormat("[QSMC JUDAS SWING] %s Swept Asia Low @ %.2f -> Bullish Manipulation", _Symbol, g_asia_lo));
+               Alert(StringFormat("[QSMC JUDAS SWING] %s Swept Asia Low @ %s -> Bullish Manipulation", _Symbol, DoubleToString(g_asia_lo, _Digits)));
          }
       }
       if(gH[i] > g_asia_hi) g_asia_swept_hi = true;
@@ -1593,6 +1720,7 @@ void AddMark(const datetime t, const double price, const bool buy, const bool is
 }
 void ProcessBar(const int i, const bool live)
 {
+   g_atr_fallback = false;   // v13.36: يُضبط لكل شمعة قبل قراءة أي ATR
    BufSig[i] = EMPTY_VALUE;
    BufEntry[i] = EMPTY_VALUE;
    BufSL[i]  = EMPTY_VALUE;
@@ -1811,19 +1939,21 @@ void ScoreZone(CZone *z, const int current_bar)
       if((g_htf_bias > 0) == z.bullish) { s += 12; z.mask |= MASK_HTF; }
       else s -= 12;
    }
-   double major = InpGoldMajorStep > 0.0 ? InpGoldMajorStep : 50.0;
-   double minor = InpGoldPsychStep > 0.0 ? InpGoldPsychStep : 10.0;
-   double nM = MathRound(mid / major) * major;
-   double nm = MathRound(mid / minor) * minor;
+   double major = PsychStepMajor();          // v13.36: مشتق من ADR للأداة
+   double minor = PsychStepMinor();
+   double nM = (major > 0.0) ? MathRound(mid / major) * major : 0.0;
+   double nm = (minor > 0.0) ? MathRound(mid / minor) * minor : 0.0;
    if(nM >= z.bot && nM <= z.top)      { s += 8; z.mask |= MASK_PSYCH; }
    else if(nm >= z.bot && nm <= z.top) { s += 4; z.mask |= MASK_PSYCH; }
-   if(g_poc >= z.bot && g_poc <= z.top) { s += 8; z.mask |= MASK_POC; }
+   if(g_poc > 0.0 && g_poc >= z.bot && g_poc <= z.top) { s += 8; z.mask |= MASK_POC; }
    if(z.tests == 0)      { s += 8; z.mask |= MASK_FRSH; }
    else if(z.tests == 1) { s += 10; z.mask |= MASK_PRV; }
    else                  { s -= 12; }
    if(IsInKillzone(gT[z.bar])) { s += 6; z.mask |= MASK_KZ; }
 
-   z.score = (int)MathMax(0, MathMin(100, MathRound(s * 100.0 / 160.0)));
+   // v13.36: مقياس غير مشبع — لا قصّ عند 100 ولا تشويه للدرجات
+   double s_pos = MathMax(0.0, (double)s);
+   z.score = (int)MathRound(100.0 * (1.0 - MathExp(-s_pos / 55.0)));
 }
 bool Eligible(CZone *z, const double price)
 {
@@ -1903,7 +2033,7 @@ double LiquidityObstacleScore(const bool buy, const double entry, const double t
    double asia = buy ? g_asia_hi : g_asia_lo;
    double f = 0.0;
 
-   if(g_poc > lo && g_poc < hi)
+   if(g_poc > 0.0 && g_poc > lo && g_poc < hi)
       f += 0.80 * PathWeight(buy, g_poc, entry, tp1);
    if(g_d1_open > lo && g_d1_open < hi)
       f += 0.50 * PathWeight(buy, g_d1_open, entry, tp1);
@@ -1920,7 +2050,8 @@ double LiquidityObstacleScore(const bool buy, const double entry, const double t
    {
       CZone *z = m_zones.At(k);
       if(z == NULL || z.dead || z.id == ignore_zone_id) continue;
-      if(z.bullish == buy || z.score < InpMinTradeScore) continue;
+      // v13.36: العائق لا يُشترط أن يكون منطقة صفقات — كل منطقة معتبرة تُحسب
+      if(z.bullish == buy || z.score < InpObstacleMinScore) continue;
       if(z.top >= lo && z.bot <= hi)
       {
          double z_mid = (z.top + z.bot) * 0.5;
@@ -2545,8 +2676,9 @@ void SNE_Zones(const int c)
       if(z == NULL || z.dead || z.score < InpMinDrawScore) continue;
       double mid = (z.top + z.bot) * 0.5;
       double dist = MathAbs(close - mid) / atr;
-      string z_desc = StringFormat("%s[%s%d] %.1f-%.1f (%.1fA)",
-                                   z.type, GradeOf(z.score), z.score, z.bot, z.top, dist);
+      string z_desc = StringFormat("%s[%s%d] %s-%s (%.1fA)",
+                                   z.type, GradeOf(z.score), z.score,
+                                   DoubleToString(z.bot, _Digits), DoubleToString(z.top, _Digits), dist);
       if(z.bullish && close >= z.bot)
       {
          if(d_cnt == 0)      { g_sne.demand_zone_1 = z_desc; d_cnt++; }
@@ -2565,23 +2697,29 @@ void SNE_Scenarios(const int c)
    double atr = AtrAt(c);
    if(g_bias > 0 && g_sne.structure_trend != "BEAR")
    {
-      g_sne.scenario_base = StringFormat("BUY %s -> TP %.1f",
-                                         (g_sne.demand_zone_1 != "NONE" ? "Dem#1" : "Supp"), g_sne.major_high);
-      g_sne.scenario_alt  = StringFormat("ALT: Supply rej -> %.1f", g_sne.major_low);
-      g_sne.scenario_invalidation = StringFormat("Kill<%.1f", g_sne.major_low - 0.5 * atr);
+      g_sne.scenario_base = StringFormat("BUY %s -> TP %s",
+                                         (g_sne.demand_zone_1 != "NONE" ? "Dem#1" : "Supp"),
+                                         DoubleToString(g_sne.major_high, _Digits));
+      g_sne.scenario_alt  = StringFormat("ALT: Supply rej -> %s", DoubleToString(g_sne.major_low, _Digits));
+      g_sne.scenario_invalidation = StringFormat("Kill<%s", DoubleToString(g_sne.major_low - 0.5 * atr, _Digits));
    }
    else if(g_bias < 0 && g_sne.structure_trend != "BULL")
    {
-      g_sne.scenario_base = StringFormat("SELL %s -> TP %.1f",
-                                         (g_sne.supply_zone_1 != "NONE" ? "Sup#1" : "Res"), g_sne.major_low);
-      g_sne.scenario_alt  = StringFormat("ALT: Demand inv -> %.1f", g_sne.major_high);
-      g_sne.scenario_invalidation = StringFormat("Kill>%.1f", g_sne.major_high + 0.5 * atr);
+      g_sne.scenario_base = StringFormat("SELL %s -> TP %s",
+                                         (g_sne.supply_zone_1 != "NONE" ? "Sup#1" : "Res"),
+                                         DoubleToString(g_sne.major_low, _Digits));
+      g_sne.scenario_alt  = StringFormat("ALT: Demand inv -> %s", DoubleToString(g_sne.major_high, _Digits));
+      g_sne.scenario_invalidation = StringFormat("Kill>%s", DoubleToString(g_sne.major_high + 0.5 * atr, _Digits));
    }
    else
    {
-      g_sne.scenario_base = StringFormat("WAIT %.1f - %.1f", g_sne.major_low, g_sne.major_high);
+      g_sne.scenario_base = StringFormat("WAIT %s - %s",
+                                         DoubleToString(g_sne.major_low, _Digits),
+                                         DoubleToString(g_sne.major_high, _Digits));
       g_sne.scenario_alt  = "ALT: Breakout expansion";
-      g_sne.scenario_invalidation = StringFormat("Bnd %.1f-%.1f", g_sne.major_low, g_sne.major_high);
+      g_sne.scenario_invalidation = StringFormat("Bnd %s-%s",
+                                         DoubleToString(g_sne.major_low, _Digits),
+                                         DoubleToString(g_sne.major_high, _Digits));
    }
 }
 void SNE_Checklist(const int c)
@@ -2652,9 +2790,11 @@ void DrawSmartPanel(const int start_y)
    else if(StringFind(g_sne.verdict, "SELL") == 0) v_col = clrTomato;
    s[n] = StringFormat("SNE: %s | %s | Clx:%s", g_sne.verdict, g_sne.phase, g_sne.climax);
    c[n++] = v_col;
-   s[n] = StringFormat("STR: %s (%d/%d/%d/%d) Hi:%.1f Lo:%.1f",
+   s[n] = StringFormat("STR: %s (%d/%d/%d/%d) Hi:%s Lo:%s",
                        g_sne.structure_trend, g_sne.hh_count, g_sne.hl_count,
-                       g_sne.lh_count, g_sne.ll_count, g_sne.major_high, g_sne.major_low);
+                       g_sne.lh_count, g_sne.ll_count,
+                       DoubleToString(g_sne.major_high, _Digits),
+                       DoubleToString(g_sne.major_low, _Digits));
    c[n++] = (g_sne.structure_trend == "BULL") ? clrLime : (g_sne.structure_trend == "BEAR" ? clrTomato : clrSilver);
    s[n] = StringFormat("MOM: %s | %s | %s", g_sne.momentum_fading, g_sne.hidden_divergence, g_sne.adx_decay);
    c[n++] = (g_sne.momentum_fading == "FADE SELL") ? clrLime : (g_sne.momentum_fading == "FADE BUY" ? clrTomato : clrSilver);
@@ -2718,8 +2858,37 @@ void Block(const string why)
 {
    if(g_blocker == "") g_blocker = why;
 }
-void CancelPendingSetup(const string reason)
+string BlockCodeName(const int c)
 {
+   switch(c)
+   {
+      case BLK_CHOP:     return "CHOP_ADX";
+      case BLK_SPREAD:   return "SPREAD";
+      case BLK_DEAD:     return "DEAD_TIME";
+      case BLK_RISK:     return "RISK_ATR_BAND";
+      case BLK_LOT:      return "MIN_LOT_VS_RISK";
+      case BLK_FRICTION: return "OBSTACLE_FRICTION";
+      case BLK_NOTOUCH:  return "NO_ZONE_TOUCH";
+      case BLK_NOREJECT: return "NO_REJECTION";
+      case BLK_TIMEOUT:  return "RETEST_TIMEOUT";
+      case BLK_LEFTZONE: return "PRICE_LEFT_ZONE";
+      case BLK_ZONEDEAD: return "ZONE_DEAD";
+      case BLK_QUALIFY:  return "NO_QUALIFIED_ZONE";
+      case BLK_DATA:     return "DATA_NOT_READY";
+   }
+   return "OTHER";
+}
+void BlockCode(const ENUM_BLOCK_CODE code, const string why)
+{
+   // v13.36: قِمع القرار — عدّاد لكل سبب رفض
+   int ci = (int)code;
+   if(ci >= 0 && ci < BLK_COUNT) g_block_cnt[ci]++;
+   Block(why);
+}
+void CancelPendingSetup(const string reason, const ENUM_BLOCK_CODE code = BLK_ZONEDEAD)
+{
+   int ci = (int)code;
+   if(ci >= 0 && ci < BLK_COUNT) g_block_cnt[ci]++;
    g_blocker = reason;
    ResetSetup(g_active);
 }
@@ -2753,10 +2922,16 @@ void ConfirmSetupExecution(CZone *best, const int i, const double entry, const d
                            const double tp1, const double tp2, const double friction, const bool live)
 {
    bool buy = best.bullish;
-   double lots = 0.0, risk_usd = 0.0, risk_pct = 0.0, comm_r = 0.0;
-   ComputePositionSizing(risk, lots, risk_usd, risk_pct, comm_r);
    double slip_price = InpSlippagePoints * _Point;
    double entry_eff  = buy ? (entry + slip_price) : (entry - slip_price);
+   // v13.36: كل مضاعفات R تُقاس من سعر التنفيذ الفعلي المخاطرة الفعلية
+   double risk_eff = MathAbs(entry_eff - sl);
+   if(risk_eff <= _Point || !MathIsValidNumber(risk_eff)) return;
+   double rr1_eff = MathAbs(tp1 - entry_eff) / risk_eff;
+   double rr2_eff = MathAbs(tp2 - entry_eff) / risk_eff;
+   double lots = 0.0, risk_usd = 0.0, risk_pct = 0.0, comm_r = 0.0;
+   ComputePositionSizing(risk_eff, lots, risk_usd, risk_pct, comm_r);
+   if(lots <= 0.0 && InpRiskMode != RISK_FIXED_LOTS) return;   // v13.36: لا إشارة بحجم صفر
 
    g_active.active         = true;
    g_active.is_buy         = buy;
@@ -2780,13 +2955,13 @@ void ConfirmSetupExecution(CZone *best, const int i, const double entry, const d
    g_active.lots           = lots;
    g_active.risk_usd       = risk_usd;
    g_active.risk_pct       = risk_pct;
-   g_active.cost_entry_r   = (risk > _Point) ? (slip_price / risk) : 0.0;
+   g_active.cost_entry_r   = 0.0;   // v13.36: الانزلاق مدمج في السعر ولم يعد يُخصم مرتين
    g_active.cost_comm_r    = comm_r;
 
-   g_tr_risk = risk;
+   g_tr_risk = risk_eff;
    g_tr_cost = friction;
-   g_tr_rr1  = rr1;
-   g_tr_rr2  = rr2;
+   g_tr_rr1  = rr1_eff;
+   g_tr_rr2  = rr2_eff;
    MarkUsed(best.id);
 
    BufSig[i]   = buy ? 1.0 : -1.0;
@@ -2797,8 +2972,10 @@ void ConfirmSetupExecution(CZone *best, const int i, const double entry, const d
    DrawHistoricalSignal(g_active);
 
    if(live && InpAlertConfirmed && !g_tester)
-      Alert(StringFormat("[QSMC] %s %s %.2fL @ %.2f SL %.2f TP1 %.2f TP2 %.2f Score %d",
-                         _Symbol, buy ? "BUY" : "SELL", lots, g_active.entry, sl, tp1, tp2, g_active.score));
+      Alert(StringFormat("[QSMC] %s %s %.2fL @ %s SL %s TP1 %s TP2 %s Score %d",
+                         _Symbol, buy ? "BUY" : "SELL", lots,
+                         DoubleToString(g_active.entry, _Digits), DoubleToString(sl, _Digits),
+                         DoubleToString(tp1, _Digits), DoubleToString(tp2, _Digits), g_active.score));
    if(live && InpEnableAIBridge)
       ExportAIPayload("SIGNAL_CONFIRMED");
 }
@@ -2806,9 +2983,9 @@ void ConfirmSetupExecution(CZone *best, const int i, const double entry, const d
 bool TryConfirmZoneOnBar(CZone *z, const int i, const long spread_pts, const bool live)
 {
    double tol = MathMax(0.0, InpTouchTolATR) * AtrAt(i);
-   if(gL[i] > z.top + tol || gH[i] < z.bot - tol) return false;
+   if(gL[i] > z.top + tol || gH[i] < z.bot - tol) { g_block_cnt[BLK_NOTOUCH]++; return false; }
    double wick_ratio = 0.0;
-   if(!CheckRejectionTrigger(i, z.bullish, wick_ratio)) return false;
+   if(!CheckRejectionTrigger(i, z.bullish, wick_ratio)) { g_block_cnt[BLK_NOREJECT]++; return false; }
    double atr = AtrAt(i);
    double entry = z.bullish ? (gC[i] + spread_pts * _Point) : gC[i];
    double sl_buf = atr * InpSLBufferATR;
@@ -2816,23 +2993,23 @@ bool TryConfirmZoneOnBar(CZone *z, const int i, const long spread_pts, const boo
    double risk = MathAbs(entry - sl);
    if(risk < atr * InpMinRiskATR || risk > atr * InpMaxRiskATR)
    {
-      Block(StringFormat("RISK %.2f ATR", risk / atr));
+      BlockCode(BLK_RISK, StringFormat("RISK %.2f ATR", risk / atr));
       return false;
    }
    if((spread_pts * _Point) > risk * 0.25)
    {
-      Block("SPREAD > 25% RISK");
+      BlockCode(BLK_SPREAD, "SPREAD > 25% RISK");
       return false;
    }
    double chk_lots = 0.0, chk_usd = 0.0, chk_pct = 0.0, chk_comm = 0.0;
    ComputePositionSizing(risk, chk_lots, chk_usd, chk_pct, chk_comm);
    if(chk_lots <= 0.0)
    {
-      Block("MIN LOT EXCEEDS TARGET RISK");
+      BlockCode(BLK_LOT, "MIN LOT EXCEEDS TARGET RISK");
       return false;
    }
    double rr1 = InpMinRR1, rr2 = InpRR2;
-   OptimizeTargetsHeuristic(z.score, risk, rr1, rr2);
+   if(InpUseTargetOptimizer) OptimizeTargetsHeuristic(z.score, risk, rr1, rr2);
    double tp1 = z.bullish ? (entry + risk * rr1) : (entry - risk * rr1);
    double tp2 = z.bullish ? (entry + risk * rr2) : (entry - risk * rr2);
    double friction = 0.0;
@@ -2841,7 +3018,7 @@ bool TryConfirmZoneOnBar(CZone *z, const int i, const long spread_pts, const boo
       friction = LiquidityObstacleScore(z.bullish, entry, tp1, tp2, z.id);
       if(friction > InpMaxPathFriction)
       {
-         Block(StringFormat("OBS SCORE %.2f>%.2f", friction, InpMaxPathFriction));
+         BlockCode(BLK_FRICTION, StringFormat("OBS SCORE %.2f>%.2f", friction, InpMaxPathFriction));
          return false;
       }
    }
@@ -2849,7 +3026,7 @@ bool TryConfirmZoneOnBar(CZone *z, const int i, const long spread_pts, const boo
    if(g_flow[i].from_ticks) z.mask |= MASK_OFD;
    if(QF_DeltaFlip(g_flow[i], gH[i], gL[i], gC[i], z.bullish)) z.mask |= MASK_FLIP;
    double vah = 0.0, val = 0.0;
-   if(QF_ValueArea(g_vp, g_vp_best, g_vp_base, InpProfileStep, 0.70, vah, val))
+   if(QF_ValueArea(g_vp, g_vp_best, g_vp_base, g_vp_step, 0.70, vah, val))
    {
       double edge = z.bullish ? val : vah;
       if(z.bot <= edge && z.top >= edge) z.mask |= MASK_VA;
@@ -2879,47 +3056,51 @@ void TryCreateSetup(const int i, const bool live)
    if(i < 40 || i == g_last_closed_bar) return;
    if(g_active.active && g_active.state == SETUP_CONFIRMED) return;
 
-   if(!g_active.active && (g_active.state == SETUP_WIN || g_active.state == SETUP_LOSS ||
-                           g_active.state == SETUP_PARTIAL || g_active.state == SETUP_INVALID))
-   {
-      ResetSetup(g_active);
-   }
-
    if(g_active.state == SETUP_RETEST)
    {
       CZone *pz = FindZone(g_active.zone_id);
       double dist_away = (pz != NULL) ? (pz.bullish ? (gL[i] - pz.top) : (pz.bot - gH[i])) : 0.0;
       if(pz == NULL || pz.dead || IsUsed(pz.id))
-         CancelPendingSetup("ZONE INVALIDATED");
+         CancelPendingSetup("ZONE INVALIDATED", BLK_ZONEDEAD);
       else if(InpRetestTimeout > 0 && (i - g_active.retest_bar) > InpRetestTimeout)
-         CancelPendingSetup("RETEST TIMEOUT");
+         CancelPendingSetup("RETEST TIMEOUT", BLK_TIMEOUT);
       else if(g_atr > 0.0 && dist_away > g_atr * 1.2)
-         CancelPendingSetup("PRICE LEFT ZONE");
+         CancelPendingSetup("PRICE LEFT ZONE", BLK_LEFTZONE);
    }
    else if(g_active.state == SETUP_READY)
    {
       CZone *rz = FindZone(g_active.zone_id);
       if(rz == NULL || rz.dead || IsUsed(rz.id) ||
          (InpRetestTimeout > 0 && (i - g_active.created_bar) > InpRetestTimeout * 2))
-         CancelPendingSetup("READY EXPIRED");
+         CancelPendingSetup("READY EXPIRED", BLK_TIMEOUT);
    }
 
    if(InpEnableDeadZones && InpBlockInDeadTime && (g_dead_time || g_dead_vol))
    {
-      Block("HALT: " + g_dead_why);
+      BlockCode(BLK_DEAD, "HALT: " + g_dead_why);
       if(g_active.state == SETUP_READY || g_active.state == SETUP_RETEST)
-         CancelPendingSetup("HALT: " + g_dead_why);
+         CancelPendingSetup("HALT: " + g_dead_why, BLK_DEAD);
       return;
    }
-   long spread_pts = live ? SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) : (long)gS[i];
-   if(spread_pts > 320)
+   if(g_atr_fallback && InpAtrFallbackPoints > 0.0)
    {
-      Block(StringFormat("SPREAD HIGH: %d", (int)spread_pts));
+      BlockCode(BLK_DATA, "ATR NOT READY");
+      return;
+   }
+   long spread_pts = live ? (long)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) : (long)gS[i];
+   double spread_px = (double)spread_pts * _Point;
+   double atr_gate  = AtrAt(i);
+   // v13.36: سقف السبريد نسبةً من ATR (يعمل على كل الأزواج) + سقف مطلق احتياطي
+   if(spread_px > InpMaxSpreadPoints * _Point ||
+      (atr_gate > 0.0 && spread_px > atr_gate * InpMaxSpreadATR))
+   {
+      BlockCode(BLK_SPREAD, StringFormat("SPREAD %d pts (%.2f ATR)", (int)spread_pts,
+                                         (atr_gate > 0.0 ? spread_px / atr_gate : 0.0)));
       return;
    }
    if(g_adx < InpADXChopLevel)
    {
-      Block(StringFormat("CHOP (ADX %.1f)", g_adx));
+      BlockCode(BLK_CHOP, StringFormat("CHOP (ADX %.1f)", g_adx));
       return;
    }
 
@@ -2965,6 +3146,9 @@ void TryCreateSetup(const int i, const bool live)
          best_ready = z;
       }
    }
+   if(best_touched == NULL && best_ready == NULL)
+      g_block_cnt[BLK_QUALIFY]++;          // v13.36: لا مرشح مؤهل على هذه الشمعة
+
    if(best_touched != NULL)
    {
       ResetSetup(g_active);
@@ -3002,9 +3186,9 @@ void TryCreateSetup(const int i, const bool live)
 void RecordClosedTradeStats(const int i, const ENUM_SETUP_STATE outcome,
                             const double gross_r, const double exit_slip_r)
 {
+   // v13.36: الانزلاق مدمج في g_active.entry و g_tr_risk، فلا يُخصم مرة ثانية.
+   // تُخصم هنا فقط العمولة وانزلاق الخروج.
    double total_cost_r = g_active.cost_comm_r + exit_slip_r;
-   // Timeout exits are measured from the slipped entry already
-   if(outcome != SETUP_INVALID) total_cost_r += g_active.cost_entry_r;
    double net_r = gross_r - total_cost_r;
 
    g_st_n++;
@@ -3160,15 +3344,15 @@ void UpdateActiveSetup(const int i, const bool live)
                g_active.tp1_hit = true;
                g_active.sl = g_active.entry;
                if(live && InpAlertConfirmed && !g_tester)
-                  Alert(StringFormat("[QSMC TARGET 1 HIT] %s %s TP1 Reached @ %.2f. SL secured at breakeven.",
-                                     _Symbol, buy ? "BUY" : "SELL", g_active.tp1));
+                  Alert(StringFormat("[QSMC TARGET 1 HIT] %s %s TP1 Reached @ %s. SL secured at breakeven.",
+                                     _Symbol, buy ? "BUY" : "SELL", DoubleToString(g_active.tp1, _Digits)));
             }
             if(m_tp2)
             {
                double gross_r = g_active.tp1_hit ? (0.5 * g_tr_rr1 + 0.5 * g_tr_rr2) : g_tr_rr2;
                if(live && InpAlertConfirmed && !g_tester)
-                  Alert(StringFormat("[QSMC TARGET 2 WIN] %s %s Full Target TP2 Reached @ %.2f!",
-                                     _Symbol, buy ? "BUY" : "SELL", g_active.tp2));
+                  Alert(StringFormat("[QSMC TARGET 2 WIN] %s %s Full Target TP2 Reached @ %s!",
+                                     _Symbol, buy ? "BUY" : "SELL", DoubleToString(g_active.tp2, _Digits)));
                FinalizeClosedTrade(i, SETUP_WIN, gross_r, 0.0, "TRADE_CLOSED_TP2", live);
                return;
             }
@@ -3198,15 +3382,15 @@ void UpdateActiveSetup(const int i, const bool live)
       g_active.tp1_hit = true;
       g_active.sl = g_active.entry;
       if(live && InpAlertConfirmed && !g_tester)
-         Alert(StringFormat("[QSMC TARGET 1 HIT] %s %s TP1 Reached @ %.2f. SL secured at breakeven.",
-                            _Symbol, buy ? "BUY" : "SELL", g_active.tp1));
+         Alert(StringFormat("[QSMC TARGET 1 HIT] %s %s TP1 Reached @ %s. SL secured at breakeven.",
+                            _Symbol, buy ? "BUY" : "SELL", DoubleToString(g_active.tp1, _Digits)));
    }
    if(hit_tp2)
    {
       double gross_r = g_active.tp1_hit ? (0.5 * g_tr_rr1 + 0.5 * g_tr_rr2) : g_tr_rr2;
       if(live && InpAlertConfirmed && !g_tester)
-         Alert(StringFormat("[QSMC TARGET 2 WIN] %s %s Full Target TP2 Reached @ %.2f!",
-                            _Symbol, buy ? "BUY" : "SELL", g_active.tp2));
+         Alert(StringFormat("[QSMC TARGET 2 WIN] %s %s Full Target TP2 Reached @ %s!",
+                            _Symbol, buy ? "BUY" : "SELL", DoubleToString(g_active.tp2, _Digits)));
       FinalizeClosedTrade(i, SETUP_WIN, gross_r, 0.0, "TRADE_CLOSED_TP2", live);
       return;
    }
@@ -3259,7 +3443,8 @@ string FormatPOIShort(const string zone_id)
 {
    CZone *z = FindZone(zone_id);
    if(z == NULL) return "None";
-   return StringFormat("%.1f-%.1f[%d]", z.bot, z.top, z.score);
+   return StringFormat("%s-%s[%d]", DoubleToString(z.bot, _Digits),
+                       DoubleToString(z.top, _Digits), z.score);
 }
 void DrawMainDash()
 {
@@ -3274,7 +3459,7 @@ void DrawMainDash()
    string s[9];
    color  c[9];
    int n = 0;
-   s[n] = StringFormat("QUANTUM SMC v13.35 | %s %s", _Symbol, EnumToString(Period()));
+   s[n] = StringFormat("QUANTUM SMC v13.36 | %s %s [SIM]", _Symbol, EnumToString(Period()));
    c[n++] = clrGold;
    string ltf_s = (g_trend > 0) ? "BULL" : (g_trend < 0 ? "BEAR" : "NEUT");
    string htf_s = (g_htf_bias > 0) ? "BULL" : (g_htf_bias < 0 ? "BEAR" : "NEUT");
@@ -3531,9 +3716,13 @@ string JsonEscape(string s)
    return s;
 }
 
-void ExportPerformanceAndCalibrationReports()
+void ExportPerformanceAndCalibrationReports(const bool force)
 {
    if(!InpExportPerfReport) return;
+   // v13.36: خنق الكتابة — لا ملفات على كل شمعة
+   static datetime last_try = 0;
+   if(!force && last_try > 0 && TimeCurrent() - last_try < 60) return;
+   last_try = TimeCurrent();
 
    double wr = (g_st_n > 0) ? (100.0 * g_st_win / g_st_n) : 0.0;
    double pf_net = (g_st_net_loss_r > 0.0) ? (g_st_net_win_r / g_st_net_loss_r) : (g_st_net_win_r > 0.0 ? 9.99 : 0.0);
@@ -3543,7 +3732,7 @@ void ExportPerformanceAndCalibrationReports()
    double avg_los = (g_st_loss > 0) ? (g_st_net_loss_r / g_st_loss) : 0.0;
 
    string rpt = "";
-   rpt += StringFormat("QuantumSMC Gold AI v13.35 - Performance & Attribution Report (%s %s)\n", _Symbol, EnumToString(Period()));
+   rpt += StringFormat("QuantumSMC Gold AI v13.36 - Performance & Attribution Report (%s %s)\n", _Symbol, EnumToString(Period()));
    rpt += "========================================================================\n";
    rpt += StringFormat("Trades: %d | Wins: %d (TP2:%d, PartialBE:%d) | Losses: %d | WinRate: %.2f%%\n",
                        g_st_n, g_st_win, g_st_tp2_wins, g_st_partial_wins, g_st_loss, wr);
@@ -3553,15 +3742,23 @@ void ExportPerformanceAndCalibrationReports()
                        exp_net, avg_win, avg_los, g_st_max_dd_r);
    rpt += StringFormat("MaxWinStreak: %d | MaxLossStreak: %d | Timeouts: %d | Ambiguous: %d | M1-Resolved: %d\n",
                        g_st_max_win_streak, g_st_max_loss_streak, g_st_time, g_st_ambig, g_st_m1_resolved);
+   rpt += "----------------------------------------------------------------------\n";
+   rpt += "Decision funnel (why setups were skipped):\n";
+   for(int b = 0; b < BLK_COUNT; b++)
+      if(g_block_cnt[b] > 0)
+         rpt += StringFormat("  %-20s %d\n", BlockCodeName(b), g_block_cnt[b]);
 
-   int hr = FileOpen("QuantumSMC_Performance_Report.txt", FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
+   string tag = _Symbol + "_" + EnumToString((ENUM_TIMEFRAMES)_Period);
+   StringReplace(tag, "/", "_");
+   StringReplace(tag, "\\", "_");
+   int hr = FileOpen("QuantumSMC_Performance_" + tag + ".txt", FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
    if(hr != INVALID_HANDLE)
    {
       FileWriteString(hr, rpt);
       FileClose(hr);
    }
 
-   int hc = FileOpen("QuantumSMC_Calibration_Report.csv", FILE_WRITE | FILE_CSV | FILE_ANSI | FILE_COMMON, ',');
+   int hc = FileOpen("QuantumSMC_Calibration_" + tag + ".csv", FILE_WRITE | FILE_CSV | FILE_ANSI | FILE_COMMON, ',');
    if(hc != INVALID_HANDLE)
    {
       FileWrite(hc, "Category", "Key", "Trades", "Wins", "Losses", "WinRatePct", "GrossR", "NetR", "ExpectancyNetR");
@@ -3592,6 +3789,14 @@ void ExportPerformanceAndCalibrationReports()
                    DoubleToString(fwr, 2), DoubleToString(g_factor_stats[b].gross_r, 2),
                    DoubleToString(g_factor_stats[b].net_r, 2), DoubleToString(fexp, 3));
       }
+      // v13.36: قِمع القرار — عدد مرات الرفض لكل سبب
+      for(int b = 0; b < BLK_COUNT; b++)
+      {
+         if(g_block_cnt[b] <= 0) continue;
+         FileWrite(hc, "BLOCK", BlockCodeName(b), g_block_cnt[b], 0, 0,
+                   DoubleToString(0.0, 2), DoubleToString(0.0, 2),
+                   DoubleToString(0.0, 2), DoubleToString(0.0, 3));
+      }
       FileClose(hc);
    }
 }
@@ -3609,7 +3814,7 @@ void ExportAIPayload(const string event_type)
    string json = "{\n";
    json += "  \"schema_version\": \"1.2.0\",\n";
    json += StringFormat("  \"event\": \"%s\",\n", JsonEscape(event_type));
-   json += "  \"engine\": \"QuantumSMC_Gold_AI_v13_35_Internal\",\n";
+   json += "  \"engine\": \"QuantumSMC_Gold_AI_v13_36_Internal\",\n";
    json += StringFormat("  \"symbol\": \"%s\",\n", JsonEscape(_Symbol));
    json += StringFormat("  \"period\": \"%s\",\n", JsonEscape(EnumToString(Period())));
    json += StringFormat("  \"time_server\": \"%s\",\n", TimeToString(cur_t, TIME_DATE | TIME_MINUTES | TIME_SECONDS));
@@ -3728,7 +3933,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       if(StringCompare(key_pressed, InpAIPayloadKey, false) == 0)
       {
          ExportAIPayload("MANUAL_SNAPSHOT");
-         ExportPerformanceAndCalibrationReports();
+         ExportPerformanceAndCalibrationReports(true);
          Print("[QSMC Internal Telemetry] Manual snapshot exported (Hotkey: ", InpAIPayloadKey, ").");
       }
    }
@@ -3742,7 +3947,8 @@ int OnInit()
       InpBattleImpulseBodyRatio > 1.0 || InpBattleRejectionWick < 0.0 ||
       InpBattleRejectionWick > 1.0 || InpBattleHighVolMultiple <= 0.0 ||
       InpEMAFast <= 0 || InpEMASlow <= 0 || InpATRPeriod <= 0 || InpADXPeriod <= 0 ||
-      InpProfileStep <= 0.0 || InpMinRiskATR <= 0.0 || InpMaxRiskATR <= InpMinRiskATR ||
+      InpProfileStep < 0.0 || InpMinRiskATR <= 0.0 || InpMaxRiskATR <= InpMinRiskATR ||
+      InpMaxSpreadATR <= 0.0 || InpMaxSpreadPoints <= 0.0 || InpAtrFallbackPoints < 0.0 ||
       InpMinRR1 <= 0.0 || InpRR2 <= InpMinRR1 || InpRiskPercent <= 0.0 ||
       InpFixedRiskAccountCurrency <= 0.0 || InpFixedLots <= 0.0 ||
       InpCommissionAccountCurrencyPerLot < 0.0 || InpSlippagePoints < 0.0)
@@ -3772,7 +3978,7 @@ int OnInit()
    ArraySetAsSeries(BufSL, false);      ArraySetAsSeries(BufTP1, false);
 
    for(int p = 0; p < 4; p++) PlotIndexSetDouble(p, PLOT_EMPTY_VALUE, EMPTY_VALUE);
-   IndicatorSetString(INDICATOR_SHORTNAME, "QuantumSMC Gold AI v13.35");
+   IndicatorSetString(INDICATOR_SHORTNAME, "QuantumSMC Gold AI v13.36");
    IndicatorSetInteger(INDICATOR_DIGITS, _Digits);
 
    hEmaFast = iMA(_Symbol, _Period, InpEMAFast, 0, MODE_EMA, PRICE_CLOSE);
@@ -3797,6 +4003,10 @@ int OnInit()
 
    g_tester = (MQLInfoInteger(MQL_TESTER) != 0);
    ParseDeadWindows();
+   int k1a = ParseHHMM(InpKZ1From), k1b = ParseHHMM(InpKZ1To);
+   int k2a = ParseHHMM(InpKZ2From), k2b = ParseHHMM(InpKZ2To);
+   if(k1a >= 0 && k1b > k1a) { g_kz1_a = k1a; g_kz1_b = k1b; }
+   if(k2a >= 0 && k2b > k2a) { g_kz2_a = k2a; g_kz2_b = k2b; }
    UpdateGMTOffset();
    LoadNews();
 
@@ -3916,6 +4126,22 @@ int OnCalculate(const int rates_total,
          while(start_idx < gN - 1 && gT[start_idx] <= g_last_proc_time) start_idx++;
       }
 
+      // v13.36: تسلسل CVD يبدأ من هنا فقط (كان يبدأ من صفر في منتصف التاريخ)
+      if(full_recalc || g_cvd_from < 2) g_cvd_from = start_idx;
+
+      // v13.36: تدفق التكات يُبنى مرة واحدة للمدى (بدل نداء لكل شمعة)،
+      // ومقسَّم إلى كتل لتقييد استهلاك الذاكرة.
+      int tick_from = (int)MathMax(start_idx, gN - (int)MathMax(1, InpTickHistoryBars));
+      if(tick_from <= gN - 2)
+      {
+         int flow_chunk = 100;
+         for(int c0 = tick_from; c0 <= gN - 2; c0 += flow_chunk)
+         {
+            int c1 = (int)MathMin(c0 + flow_chunk - 1, gN - 2);
+            QF_BuildTickFlowRange(_Symbol, c0, c1);
+         }
+      }
+
       for(int i = start_idx; i < gN - 1; i++)
       {
          // after a shift rebuild, keep alerts/export for the newly closed bar
@@ -4003,7 +4229,7 @@ int OnCalculate(const int rates_total,
 
 void OnDeinit(const int reason)
 {
-   ExportPerformanceAndCalibrationReports();
+   ExportPerformanceAndCalibrationReports(true);
 
    if(hEmaFast != INVALID_HANDLE)    IndicatorRelease(hEmaFast);
    if(hEmaSlow != INVALID_HANDLE)    IndicatorRelease(hEmaSlow);
